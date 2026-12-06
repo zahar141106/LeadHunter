@@ -58,7 +58,6 @@ def get_social_type(domain):
 
 
 async def extract_business_data(page, name, card_url):
-
     data = {
         "name": name,
         "card_url": card_url,
@@ -97,7 +96,6 @@ async def extract_business_data(page, name, card_url):
     seen_urls = set()
 
     for index in range(await links.count()):
-
         link = links.nth(index)
 
         try:
@@ -128,7 +126,6 @@ async def extract_business_data(page, name, card_url):
         social_type = get_social_type(domain)
 
         if social_type:
-
             if any(
                 word in full_url.lower()
                 for word in [
@@ -140,7 +137,6 @@ async def extract_business_data(page, name, card_url):
                 continue
 
             data["socials"][social_type].append(full_url)
-
         else:
             data["websites"].append(full_url)
 
@@ -148,11 +144,9 @@ async def extract_business_data(page, name, card_url):
 
 
 async def get_organization_url(card):
-
     links = card.locator('a[href*="/maps/org/"]')
 
     for index in range(await links.count()):
-
         href = await links.nth(index).get_attribute("href")
 
         if not href:
@@ -160,11 +154,7 @@ async def get_organization_url(card):
 
         if any(
             part in href
-            for part in [
-                "/reviews/",
-                "/gallery/",
-                "/menu/",
-            ]
+            for part in ["/reviews/", "/gallery/", "/menu/"]
         ):
             continue
 
@@ -174,14 +164,11 @@ async def get_organization_url(card):
 
 
 async def find_scroll_container(page):
-
     cards = page.locator(".search-snippet-view")
 
     if await cards.count() == 0:
         return None
 
-    # Ищем ближайшего предка карточки,
-    # который действительно имеет прокручиваемую область.
     result = await cards.first.evaluate("""
         (element) => {
             let node = element.parentElement;
@@ -213,17 +200,8 @@ async def find_scroll_container(page):
     """)
 
     if not result:
-        print(
-            "Не удалось автоматически определить "
-            "панель прокрутки."
-        )
         return None
 
-    print("\nНайдена панель прокрутки:")
-    print(result)
-
-    # Используем сам элемент через JS-поиск по его
-    # классу или ID, а не случайный контейнер страницы.
     selector = result.get("selector")
 
     if selector:
@@ -232,10 +210,7 @@ async def find_scroll_container(page):
     class_name = result.get("className", "")
 
     if class_name:
-        classes = [
-            item for item in class_name.split()
-            if item
-        ]
+        classes = [item for item in class_name.split() if item]
 
         if classes:
             selector = "." + ".".join(classes)
@@ -257,7 +232,6 @@ class BrowserManager:
         self.last_results = []
 
     async def collect_organizations(self):
-
         organizations = []
         seen_cards = set()
         unchanged_rounds = 0
@@ -301,10 +275,7 @@ class BrowserManager:
 
                 organization_url = await get_organization_url(card)
 
-                if not organization_url:
-                    continue
-
-                if organization_url in seen_cards:
+                if not organization_url or organization_url in seen_cards:
                     continue
 
                 seen_cards.add(organization_url)
@@ -333,16 +304,10 @@ class BrowserManager:
                 unchanged_rounds = 0
 
             if unchanged_rounds >= 3:
-                print(
-                    "Новых организаций нет три цикла подряд. "
-                    "Завершаем сбор."
-                )
+                print("Новых организаций нет три цикла подряд.")
                 break
 
-            # Прокручиваем найденную панель.
-            scroll_container = await find_scroll_container(
-                self.page
-            )
+            scroll_container = await find_scroll_container(self.page)
 
             if scroll_container:
                 await scroll_container.evaluate("""
@@ -352,9 +317,6 @@ class BrowserManager:
                     }
                 """)
             else:
-                print(
-                    "Прокручиваем страницу как запасной вариант."
-                )
                 await self.page.mouse.wheel(0, 1000)
 
             await self.page.wait_for_timeout(SCROLL_PAUSE_MS)
@@ -370,14 +332,17 @@ class BrowserManager:
         self,
         city: str,
         category: str,
-        radius: int
+        radius: int,
+        on_lead=None,
     ):
 
         if self.is_running:
-            return False, "Браузер уже запущен."
+            return False, "Поиск уже запущен другим пользователем."
+
+        self.is_running = True
+        self.last_results = []
 
         detail_page = None
-        self.last_results = []
 
         try:
             self.playwright = await async_playwright().start()
@@ -389,7 +354,7 @@ class BrowserManager:
             self.page = await self.browser.new_page(
                 viewport={
                     "width": 1366,
-                    "height": 900
+                    "height": 900,
                 }
             )
 
@@ -406,18 +371,13 @@ class BrowserManager:
             print(f"Запрос: {search_query}")
             print(f"Цель: {TARGET_COUNT} организаций")
             print(f"Выбранный радиус: {radius} км")
-            print(
-                "Примечание: радиус пока не ограничивает "
-                "выдачу Яндекс Карт."
-            )
+            print("Радиус пока не ограничивает выдачу Яндекс Карт.")
 
             await self.page.goto(
                 url,
                 wait_until="domcontentloaded",
-                timeout=60000
+                timeout=60000,
             )
-
-            self.is_running = True
 
             print("\nОжидаем результаты...")
             await self.page.wait_for_timeout(7000)
@@ -433,13 +393,13 @@ class BrowserManager:
             detail_page = await self.browser.new_page(
                 viewport={
                     "width": 1366,
-                    "height": 900
+                    "height": 900,
                 }
             )
 
             for index, organization in enumerate(
                 organizations,
-                start=1
+                start=1,
             ):
 
                 if not self.is_running:
@@ -450,8 +410,7 @@ class BrowserManager:
 
                 print("\n--------------------------------")
                 print(
-                    f"Проверка {index} из "
-                    f"{len(organizations)}"
+                    f"Проверка {index} из {len(organizations)}"
                 )
                 print(f"Организация: {name}")
                 print(f"Карточка: {organization_url}")
@@ -460,7 +419,7 @@ class BrowserManager:
                     await detail_page.goto(
                         organization_url,
                         wait_until="domcontentloaded",
-                        timeout=60000
+                        timeout=60000,
                     )
 
                     await detail_page.wait_for_timeout(3000)
@@ -479,16 +438,13 @@ class BrowserManager:
                             "доступ ограничен",
                         ]
                     ):
-                        print(
-                            "Обнаружено возможное ограничение. "
-                            "Останавливаем проверку."
-                        )
+                        print("Обнаружено возможное ограничение.")
                         break
 
                     business = await extract_business_data(
                         detail_page,
                         name,
-                        organization_url
+                        organization_url,
                     )
 
                     business["website_not_listed"] = (
@@ -509,15 +465,28 @@ class BrowserManager:
 
                     if business["website_not_listed"]:
                         print("РЕЗУЛЬТАТ: сайт не указан")
+
+                        # Отправляем лид в Telegram сразу после проверки.
+                        if on_lead:
+                            try:
+                                await on_lead(business)
+                                print(
+                                    f"Лид отправлен в Telegram: "
+                                    f"{business['name']}"
+                                )
+                            except Exception as error:
+                                print(
+                                    "Не удалось отправить лида "
+                                    f"в Telegram: {error}"
+                                )
                     else:
                         print("РЕЗУЛЬТАТ: найдена внешняя ссылка")
 
                 except Exception as error:
-                    print(
-                        f"Ошибка проверки карточки: {error}"
-                    )
+                    print(f"Ошибка проверки карточки: {error}")
 
-                await detail_page.wait_for_timeout(2000)
+                if self.is_running:
+                    await detail_page.wait_for_timeout(2000)
 
             leads = [
                 business
@@ -528,9 +497,7 @@ class BrowserManager:
             print("\n================================")
             print("ИТОГИ ПОИСКА LEADHUNTER")
             print("================================")
-            print(
-                f"Собрано организаций: {len(organizations)}"
-            )
+            print(f"Собрано организаций: {len(organizations)}")
             print(
                 f"Проверено организаций: "
                 f"{len(self.last_results)}"
@@ -538,7 +505,6 @@ class BrowserManager:
             print(f"Сайт не указан: {len(leads)}")
 
             for index, lead in enumerate(leads, start=1):
-
                 print(f"\n{index}. {lead['name']}")
                 print(
                     f"Телефон: "
@@ -550,15 +516,12 @@ class BrowserManager:
                     for link in links:
                         print(f"{social}: {link}")
 
-            print("\n================================")
-            print("ПОИСК ЗАВЕРШЁН")
-            print("================================")
+            print("\nПОИСК ЗАВЕРШЁН")
 
             summary = (
                 f"Поиск завершён!\n\n"
                 f"Собрано организаций: {len(organizations)}\n"
-                f"Проверено организаций: "
-                f"{len(self.last_results)}\n"
+                f"Проверено организаций: {len(self.last_results)}\n"
                 f"Сайт не указан: {len(leads)}"
             )
 
@@ -573,9 +536,7 @@ class BrowserManager:
                         f"Карточка: {lead['card_url']}\n"
                     )
 
-            summary += (
-                "\nПодробности смотри в терминале."
-            )
+            summary += "\nПодробности смотри в терминале."
 
             return True, summary
 
@@ -583,12 +544,13 @@ class BrowserManager:
             return False, f"Ошибка поиска: {error}"
 
         finally:
-
             if detail_page:
                 try:
                     await detail_page.close()
                 except Exception:
                     pass
+
+            await self.stop_search()
 
     async def stop_search(self):
 
