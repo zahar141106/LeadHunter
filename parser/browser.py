@@ -5,6 +5,10 @@ from urllib.parse import quote_plus, urljoin, urlparse
 from playwright.async_api import async_playwright
 
 
+TARGET_COUNT = 20
+MAX_SCROLLS = 15
+SCROLL_PAUSE_MS = 1800
+
 SOCIAL_DOMAINS = {
     "t.me": "Telegram",
     "telegram.me": "Telegram",
@@ -47,10 +51,7 @@ def is_ignored_domain(domain):
 
 def get_social_type(domain):
     for social_domain, social_name in SOCIAL_DOMAINS.items():
-        if (
-            domain == social_domain
-            or domain.endswith("." + social_domain)
-        ):
+        if domain == social_domain or domain.endswith("." + social_domain):
             return social_name
 
     return None
@@ -75,13 +76,10 @@ async def extract_business_data(page, name, card_url):
     }
 
     try:
-        body_text = await page.locator("body").inner_text(
-            timeout=10000
-        )
+        body_text = await page.locator("body").inner_text(timeout=10000)
     except Exception:
         body_text = ""
 
-    # Поиск российского номера телефона
     phone_pattern = (
         r"(?:\+7|8)\s*"
         r"[\(\-]?\d{3}[\)\s\-]*"
@@ -95,13 +93,10 @@ async def extract_business_data(page, name, card_url):
     if phone_match:
         data["phone"] = phone_match.group(0).strip()
 
-    # Извлечение внешних ссылок
     links = page.locator("a[href]")
-    links_count = await links.count()
-
     seen_urls = set()
 
-    for index in range(links_count):
+    for index in range(await links.count()):
 
         link = links.nth(index)
 
@@ -110,10 +105,7 @@ async def extract_business_data(page, name, card_url):
         except Exception:
             continue
 
-        if not href:
-            continue
-
-        if href.startswith(
+        if not href or href.startswith(
             ("tel:", "mailto:", "javascript:")
         ):
             continue
@@ -137,7 +129,6 @@ async def extract_business_data(page, name, card_url):
 
         if social_type:
 
-            # Убираем известные служебные аккаунты Яндекса
             if any(
                 word in full_url.lower()
                 for word in [
@@ -182,6 +173,80 @@ async def get_organization_url(card):
     return None
 
 
+async def find_scroll_container(page):
+
+    cards = page.locator(".search-snippet-view")
+
+    if await cards.count() == 0:
+        return None
+
+    # Ищем ближайшего предка карточки,
+    # который действительно имеет прокручиваемую область.
+    result = await cards.first.evaluate("""
+        (element) => {
+            let node = element.parentElement;
+
+            while (node && node !== document.body) {
+                const style = getComputedStyle(node);
+
+                if (
+                    node.scrollHeight > node.clientHeight + 50 &&
+                    (
+                        style.overflowY === "auto" ||
+                        style.overflowY === "scroll"
+                    )
+                ) {
+                    return {
+                        tag: node.tagName,
+                        className: String(node.className),
+                        selector: node.id
+                            ? "#" + CSS.escape(node.id)
+                            : null
+                    };
+                }
+
+                node = node.parentElement;
+            }
+
+            return null;
+        }
+    """)
+
+    if not result:
+        print(
+            "Не удалось автоматически определить "
+            "панель прокрутки."
+        )
+        return None
+
+    print("\nНайдена панель прокрутки:")
+    print(result)
+
+    # Используем сам элемент через JS-поиск по его
+    # классу или ID, а не случайный контейнер страницы.
+    selector = result.get("selector")
+
+    if selector:
+        return page.locator(selector).first
+
+    class_name = result.get("className", "")
+
+    if class_name:
+        classes = [
+            item for item in class_name.split()
+            if item
+        ]
+
+        if classes:
+            selector = "." + ".".join(classes)
+            locator = page.locator(selector).first
+
+            if await locator.count() > 0:
+                return locator
+
+    return None
+
+
 class BrowserManager:
 
     def __init__(self):
@@ -190,6 +255,116 @@ class BrowserManager:
         self.page = None
         self.is_running = False
         self.last_results = []
+
+    async def collect_organizations(self):
+
+        organizations = []
+        seen_cards = set()
+        unchanged_rounds = 0
+
+        print("\nСобираем организации...")
+
+        for scroll_number in range(MAX_SCROLLS):
+
+            if not self.is_running:
+                break
+
+            cards = self.page.locator(".search-snippet-view")
+            count = await cards.count()
+
+            print(
+                f"\nЦикл {scroll_number + 1}/{MAX_SCROLLS}. "
+                f"Карточек сейчас: {count}"
+            )
+
+            previous_count = len(organizations)
+
+            for index in range(count):
+
+                if not self.is_running:
+                    break
+
+                card = cards.nth(index)
+
+                try:
+                    card_text = await card.inner_text()
+                except Exception:
+                    continue
+
+                lines = [
+                    line.strip()
+                    for line in card_text.splitlines()
+                    if line.strip()
+                ]
+
+                name = lines[0] if lines else "Неизвестно"
+
+                organization_url = await get_organization_url(card)
+
+                if not organization_url:
+                    continue
+
+                if organization_url in seen_cards:
+                    continue
+
+                seen_cards.add(organization_url)
+
+                organizations.append({
+                    "name": name,
+                    "url": organization_url,
+                })
+
+                print(
+                    f"Добавлена организация "
+                    f"{len(organizations)}: {name}"
+                )
+
+                if len(organizations) >= TARGET_COUNT:
+                    break
+
+            if len(organizations) >= TARGET_COUNT:
+                break
+
+            added = len(organizations) - previous_count
+
+            if added == 0:
+                unchanged_rounds += 1
+            else:
+                unchanged_rounds = 0
+
+            if unchanged_rounds >= 3:
+                print(
+                    "Новых организаций нет три цикла подряд. "
+                    "Завершаем сбор."
+                )
+                break
+
+            # Прокручиваем найденную панель.
+            scroll_container = await find_scroll_container(
+                self.page
+            )
+
+            if scroll_container:
+                await scroll_container.evaluate("""
+                    element => {
+                        element.scrollTop +=
+                            Math.max(500, element.clientHeight * 0.8);
+                    }
+                """)
+            else:
+                print(
+                    "Прокручиваем страницу как запасной вариант."
+                )
+                await self.page.mouse.wheel(0, 1000)
+
+            await self.page.wait_for_timeout(SCROLL_PAUSE_MS)
+
+        print(
+            f"\nВсего уникальных организаций: "
+            f"{len(organizations)}"
+        )
+
+        return organizations
 
     async def start_search(
         self,
@@ -229,6 +404,7 @@ class BrowserManager:
             print("LEADHUNTER: ПОИСК")
             print("================================")
             print(f"Запрос: {search_query}")
+            print(f"Цель: {TARGET_COUNT} организаций")
             print(f"Выбранный радиус: {radius} км")
             print(
                 "Примечание: радиус пока не ограничивает "
@@ -246,58 +422,13 @@ class BrowserManager:
             print("\nОжидаем результаты...")
             await self.page.wait_for_timeout(7000)
 
-            cards = self.page.locator(".search-snippet-view")
-            count = await cards.count()
+            organizations = await self.collect_organizations()
 
-            print(f"Найдено карточек: {count}")
-
-            if count == 0:
-                return True, "Карточки организаций не найдены."
-
-            # Сначала сохраняем ссылки и названия карточек,
-            # чтобы переходы по страницам не мешали поисковой выдаче.
-            organizations = []
-            seen_cards = set()
-
-            for index in range(count):
-
-                card = cards.nth(index)
-
-                try:
-                    card_text = await card.inner_text()
-                except Exception:
-                    continue
-
-                lines = [
-                    line.strip()
-                    for line in card_text.splitlines()
-                    if line.strip()
-                ]
-
-                name = lines[0] if lines else "Неизвестно"
-
-                organization_url = await get_organization_url(card)
-
-                if not organization_url:
-                    continue
-
-                if organization_url in seen_cards:
-                    continue
-
-                seen_cards.add(organization_url)
-
-                organizations.append({
-                    "name": name,
-                    "url": organization_url,
-                })
-
-            print(
-                f"Карточек с найденной ссылкой: "
-                f"{len(organizations)}"
-            )
+            if not self.is_running:
+                return True, "Поиск остановлен."
 
             if not organizations:
-                return True, "Не удалось получить ссылки на организации."
+                return True, "Организации не найдены."
 
             detail_page = await self.browser.new_page(
                 viewport={
@@ -306,8 +437,10 @@ class BrowserManager:
                 }
             )
 
-            # Последовательно проверяем карточки
-            for index, organization in enumerate(organizations):
+            for index, organization in enumerate(
+                organizations,
+                start=1
+            ):
 
                 if not self.is_running:
                     break
@@ -317,8 +450,8 @@ class BrowserManager:
 
                 print("\n--------------------------------")
                 print(
-                    f"Проверка {index + 1} "
-                    f"из {len(organizations)}"
+                    f"Проверка {index} из "
+                    f"{len(organizations)}"
                 )
                 print(f"Организация: {name}")
                 print(f"Карточка: {organization_url}")
@@ -336,7 +469,6 @@ class BrowserManager:
                         "body"
                     ).inner_text(timeout=10000)
 
-                    # При признаках ограничения прекращаем проверку
                     lower_text = body_text.lower()
 
                     if any(
@@ -348,8 +480,8 @@ class BrowserManager:
                         ]
                     ):
                         print(
-                            "Обнаружено возможное ограничение "
-                            "доступа. Останавливаем проверку."
+                            "Обнаружено возможное ограничение. "
+                            "Останавливаем проверку."
                         )
                         break
 
@@ -359,32 +491,34 @@ class BrowserManager:
                         organization_url
                     )
 
-                    # Сайт не указан в карточке,
-                    # если не обнаружено внешних ссылок-кандидатов.
                     business["website_not_listed"] = (
                         len(business["websites"]) == 0
                     )
 
                     self.last_results.append(business)
 
-                    print(f"Телефон: {business['phone'] or 'Не найден'}")
                     print(
-                        "Внешних ссылок-кандидатов на сайт: "
+                        f"Телефон: "
+                        f"{business['phone'] or 'Не найден'}"
+                    )
+
+                    print(
+                        f"Ссылок-кандидатов на сайт: "
                         f"{len(business['websites'])}"
                     )
 
                     if business["website_not_listed"]:
                         print("РЕЗУЛЬТАТ: сайт не указан")
                     else:
-                        print("РЕЗУЛЬТАТ: найдена ссылка на внешний сайт")
+                        print("РЕЗУЛЬТАТ: найдена внешняя ссылка")
 
                 except Exception as error:
-                    print(f"Ошибка проверки карточки: {error}")
+                    print(
+                        f"Ошибка проверки карточки: {error}"
+                    )
 
-                # Небольшая пауза между переходами
                 await detail_page.wait_for_timeout(2000)
 
-            # Формируем список потенциальных лидов
             leads = [
                 business
                 for business in self.last_results
@@ -394,7 +528,9 @@ class BrowserManager:
             print("\n================================")
             print("ИТОГИ ПОИСКА LEADHUNTER")
             print("================================")
-
+            print(
+                f"Собрано организаций: {len(organizations)}"
+            )
             print(
                 f"Проверено организаций: "
                 f"{len(self.last_results)}"
@@ -420,8 +556,9 @@ class BrowserManager:
 
             summary = (
                 f"Поиск завершён!\n\n"
-                f"Найдено карточек: {count}\n"
-                f"Проверено организаций: {len(self.last_results)}\n"
+                f"Собрано организаций: {len(organizations)}\n"
+                f"Проверено организаций: "
+                f"{len(self.last_results)}\n"
                 f"Сайт не указан: {len(leads)}"
             )
 
@@ -437,7 +574,7 @@ class BrowserManager:
                     )
 
             summary += (
-                "\nПодробные результаты смотри в терминале."
+                "\nПодробности смотри в терминале."
             )
 
             return True, summary
@@ -446,6 +583,7 @@ class BrowserManager:
             return False, f"Ошибка поиска: {error}"
 
         finally:
+
             if detail_page:
                 try:
                     await detail_page.close()
